@@ -127,6 +127,7 @@
     }
     .ghost-btn:hover:not(:disabled) { background: rgba(255,255,255,0.3); }
     .ghost-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .ghost-btn.active { background: rgba(255,255,255,0.4); }
     #sidebar-toggle { display: none; }
 
     #chat-box {
@@ -453,6 +454,7 @@
       <button id="sidebar-toggle" class="ghost-btn" type="button" title="会話一覧">一覧</button>
       <h1 id="chat-title">Chrome Built-in AI Chat</h1>
       <span id="status">確認中...</span>
+      <button id="speech-btn" class="ghost-btn" type="button" title="AIの応答を読み上げる">読み上げ ON</button>
       <button id="reset-btn" class="ghost-btn" type="button" title="この会話をクリア">クリア</button>
       <button id="settings-btn" class="ghost-btn" type="button" title="システムプロンプトと応答スタイル">設定</button>
     </header>
@@ -526,12 +528,14 @@
   const samplingSelect = document.getElementById('sampling-mode-select');
   const settingsCancelBtn = document.getElementById('settings-cancel');
   const settingsSaveBtn = document.getElementById('settings-save');
+  const speechBtn = document.getElementById('speech-btn');
   const toastEl = document.getElementById('toast');
 
   const STORAGE_KEY = 'localchat.conversations.v1';
   const DEFAULT_SYSTEM_PROMPT = 'あなたは親切で簡潔に答える日本語のAIアシスタントです。画像や音声が添付された場合は内容を読み取って回答してください。';
   const DEFAULT_SAMPLING_MODE = 'balanced';
   const MODEL_LANGUAGES = ['ja', 'en'];
+  const SPEECH_STORAGE_KEY = 'localchat.speech.v1';
 
   let api = null;
   let aiReady = false;
@@ -553,6 +557,16 @@
   let toastTimer = null;
   let conversations = [];
   let active = null;
+
+  let speechSupported = false;
+  let speechEnabled = true;
+  let speechVoices = [];
+  let speechQueue = [];
+  let speechBusy = false;
+  let speechToken = 0;
+  let speechSource = null;
+  let speechConsumed = 0;
+  let speechFence = false;
 
   function newId() {
     if (self.crypto && typeof crypto.randomUUID === 'function') return crypto.randomUUID();
@@ -762,6 +776,221 @@
     chatBox.scrollTop = chatBox.scrollHeight;
   }
 
+  // ---- Web Speech API（読み上げ） ----
+  function refreshSpeechVoices() {
+    if (!speechSupported) return;
+    try {
+      speechVoices = speechSynthesis.getVoices() || [];
+    } catch (err) {
+      speechVoices = [];
+    }
+  }
+
+  function pickSpeechVoice() {
+    if (!speechVoices.length) refreshSpeechVoices();
+    return speechVoices.find((voice) => /^ja(\b|[-_])/i.test(voice.lang)) || null;
+  }
+
+  function speechIsActive() {
+    if (!speechSupported) return false;
+    return speechBusy || speechQueue.length > 0 || speechSynthesis.speaking || speechSynthesis.pending;
+  }
+
+  function stopSpeaking() {
+    speechToken += 1;
+    speechQueue = [];
+    speechBusy = false;
+    speechSource = null;
+    if (!speechSupported) return;
+    try {
+      speechSynthesis.cancel();
+    } catch (err) {}
+  }
+
+  function pumpSpeech() {
+    if (!speechSupported || speechBusy) return;
+    const text = speechQueue.shift();
+    if (!text) return;
+
+    const token = speechToken;
+    speechBusy = true;
+
+    const utterance = new SpeechSynthesisUtterance(text);
+    const voice = pickSpeechVoice();
+    utterance.lang = voice ? voice.lang : 'ja-JP';
+    utterance.rate = 1;
+    utterance.pitch = 1;
+    if (voice) utterance.voice = voice;
+
+    const done = () => {
+      if (token !== speechToken) return;
+      speechBusy = false;
+      pumpSpeech();
+    };
+    utterance.onend = done;
+    utterance.onerror = done;
+
+    try {
+      speechSynthesis.speak(utterance);
+    } catch (err) {
+      console.warn(err);
+      done();
+    }
+  }
+
+  function queueSpeech(text) {
+    if (!speechSupported || !text) return;
+    speechQueue.push(text);
+    pumpSpeech();
+  }
+
+  function sanitizeForSpeech(text) {
+    return String(text)
+      .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
+      .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+      .replace(/`+([^`]*)`+/g, '$1')
+      .replace(/^\s*\d+\.\s+/gm, '')
+      .replace(/^[\s>*#+-]+/gm, '')
+      .replace(/[*_~]/g, '')
+      .replace(/\|/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  // コードブロックを除きつつ、フェンスの開閉状態をチャンクをまたいで保持する
+  function stripSpeechChunk(raw) {
+    let out = '';
+    for (const line of String(raw).split('\n')) {
+      if (/^\s*```/.test(line)) {
+        speechFence = !speechFence;
+        continue;
+      }
+      if (speechFence) continue;
+      out += line + '\n';
+    }
+    return sanitizeForSpeech(out);
+  }
+
+  function speechBoundary(raw) {
+    const re = /[。！？!?…\n]|\.(?=\s|$)/g;
+    let last = -1;
+    let match;
+    while ((match = re.exec(raw))) last = match.index + match[0].length;
+    return last;
+  }
+
+  function speechResetStream() {
+    speechConsumed = 0;
+    speechFence = false;
+    speechSource = 'stream';
+  }
+
+  function speechFeed(full) {
+    if (!speechSupported || !speechEnabled || speechSource !== 'stream') return;
+    const pending = full.slice(speechConsumed);
+    if (!pending) return;
+
+    let cut = speechBoundary(pending);
+    if (cut <= 0) {
+      if (pending.length < 120) return;
+      const space = pending.lastIndexOf(' ', 120);
+      cut = space > 40 ? space + 1 : 120;
+    }
+
+    const piece = pending.slice(0, cut);
+    speechConsumed += cut;
+    const spoken = stripSpeechChunk(piece);
+    if (spoken) queueSpeech(spoken);
+  }
+
+  function speechFlush(full) {
+    if (!speechSupported || !speechEnabled || speechSource !== 'stream') return;
+    const pending = full.slice(speechConsumed);
+    speechConsumed = full.length;
+    const spoken = stripSpeechChunk(pending);
+    if (spoken) queueSpeech(spoken);
+  }
+
+  function enqueueSpeechText(text) {
+    if (!speechSupported) return;
+    const sentences = text.match(/[^。！？!?…]+[。！？!?…]*/g) || [];
+    let buffer = '';
+    for (const sentence of sentences) {
+      buffer += sentence;
+      if (buffer.trim().length >= 40) {
+        speechQueue.push(buffer.trim());
+        buffer = '';
+      }
+    }
+    if (buffer.trim()) speechQueue.push(buffer.trim());
+    pumpSpeech();
+  }
+
+  function toggleSpeakMessage(message, index) {
+    if (!speechSupported) {
+      toast('このブラウザは読み上げに対応していません');
+      return;
+    }
+    const key = 'msg:' + index;
+    if (speechSource === key && speechIsActive()) {
+      stopSpeaking();
+      return;
+    }
+    const text = message && message.text ? message.text : '';
+    if (!text.trim()) {
+      toast('読み上げる内容がありません');
+      return;
+    }
+    stopSpeaking();
+    speechSource = key;
+    speechFence = false;
+    const cleaned = stripSpeechChunk(text);
+    if (!cleaned) {
+      toast('読み上げる内容がありません');
+      return;
+    }
+    enqueueSpeechText(cleaned);
+  }
+
+  function updateSpeechButton() {
+    if (!speechBtn) return;
+    if (!speechSupported) {
+      speechBtn.textContent = '読み上げ非対応';
+      speechBtn.disabled = true;
+      return;
+    }
+    speechBtn.textContent = speechEnabled ? '読み上げ ON' : '読み上げ OFF';
+    speechBtn.classList.toggle('active', speechEnabled);
+  }
+
+  function toggleSpeech() {
+    if (!speechSupported) return;
+    speechEnabled = !speechEnabled;
+    try {
+      localStorage.setItem(SPEECH_STORAGE_KEY, speechEnabled ? '1' : '0');
+    } catch (err) {}
+    if (!speechEnabled) stopSpeaking();
+    updateSpeechButton();
+    toast(speechEnabled ? '読み上げをオンにしました' : '読み上げをオフにしました');
+  }
+
+  function initSpeech() {
+    speechSupported = 'speechSynthesis' in window && 'SpeechSynthesisUtterance' in window;
+    if (!speechSupported) {
+      speechEnabled = false;
+      updateSpeechButton();
+      return;
+    }
+    try {
+      const stored = localStorage.getItem(SPEECH_STORAGE_KEY);
+      if (stored === '0') speechEnabled = false;
+      else if (stored === '1') speechEnabled = true;
+    } catch (err) {}
+    refreshSpeechVoices();
+    speechSynthesis.addEventListener('voiceschanged', refreshSpeechVoices);
+    updateSpeechButton();
+  }
+
   function appendSystem(text) {
     const el = document.createElement('div');
     el.className = 'message system';
@@ -818,6 +1047,7 @@
     actions.className = 'msg-actions';
     actions.appendChild(makeActionButton('コピー', 'copy'));
     if (message.role === 'assistant') {
+      actions.appendChild(makeActionButton('読み上げ', 'speak'));
       if (isLastAssistant) actions.appendChild(makeActionButton('再生成', 'regen'));
       actions.appendChild(makeActionButton('分岐', 'branch'));
     }
@@ -1168,6 +1398,9 @@
   async function generateAssistant(userMessage, conv) {
     if (!session) return;
 
+    stopSpeaking();
+    speechResetStream();
+
     const usedSession = session;
     const myController = new AbortController();
     controller = myController;
@@ -1227,7 +1460,10 @@
         }
         contentEl.textContent = full;
         scrollToBottom();
+        speechFeed(full);
       }
+
+      speechFlush(full);
 
       if (full.trim()) {
         conv.messages.push({ role: 'assistant', text: full });
@@ -1235,6 +1471,7 @@
         saveConversations();
       }
     } catch (err) {
+      stopSpeaking();
       if (err.name === 'AbortError') {
         aborted = true;
         if (full.trim()) {
@@ -1253,6 +1490,10 @@
         setBusy(false);
       }
       if (active === conv) {
+        if (speechSource === 'stream' && speechIsActive()) {
+          const lastIndex = findLastAssistantIndex(conv.messages);
+          if (lastIndex >= 0) speechSource = 'msg:' + lastIndex;
+        }
         renderConversation();
         if (aborted) appendSystem('生成を中断しました。');
         if (errorMessage) appendSystem(`エラー: ${errorMessage}`);
@@ -1262,6 +1503,7 @@
 
   async function stopGeneration() {
     if (!generating) return;
+    stopSpeaking();
     if (controller) controller.abort();
     if (generationPromise) {
       try { await generationPromise; } catch (err) {}
@@ -1390,6 +1632,7 @@
 
     await stopGeneration();
     destroySessions();
+    stopSpeaking();
 
     active = conversations.find((conv) => conv.id === id) || conversations[0];
     if (!active) return;
@@ -1438,6 +1681,7 @@
 
     await stopGeneration();
     destroySessions();
+    stopSpeaking();
     clearPending();
 
     if (!conversations.length) conversations.push(newConversation());
@@ -1465,6 +1709,7 @@
   async function clearConversation() {
     if (generating || !active) return;
 
+    stopSpeaking();
     clearPending();
     active.messages = [];
     active.title = '新しい会話';
@@ -1610,6 +1855,7 @@
   newChatBtn.addEventListener('click', createConversation);
   sidebarToggle.addEventListener('click', () => document.body.classList.toggle('sidebar-open'));
   settingsBtn.addEventListener('click', openSettings);
+  speechBtn.addEventListener('click', toggleSpeech);
   settingsCancelBtn.addEventListener('click', closeSettings);
   settingsSaveBtn.addEventListener('click', saveSettings);
 
@@ -1676,6 +1922,8 @@
 
     if (action === 'copy') {
       copyText(message ? message.text : '');
+    } else if (action === 'speak') {
+      toggleSpeakMessage(message, index);
     } else if (action === 'regen') {
       regenerate();
     } else if (action === 'branch') {
@@ -1690,6 +1938,7 @@
   updateHeader();
   renderConversation();
   applyCapsToUI();
+  initSpeech();
   initAI();
 </script>
 
