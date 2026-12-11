@@ -6,6 +6,9 @@ Chrome内蔵のGemini NanoをPrompt API経由で利用する、単一HTMLファ�
 
 https://silica.github.io/LocalChat/
 
+[かわいい女の子のAIがテトリスのプレイを実況してくれるアプリ](https://silica.github.io/LocalChat/game.html)
+
+
 ## Requirements
 
 - PC版Google Chrome
@@ -33,3 +36,11 @@ https://silica.github.io/LocalChat/
 
 - サイドバーで会話の作成・切り替え・削除
 - 任意のAI応答からの「分岐」で会話を複製
+
+## テトリス・トーク(game.html)
+
+- `game.html` を開くと、左側でテトリス、右側でSVGの女の子「ミント」が遊びます
+- 盤面の画像と状態(スコア・次のピース・積み上がりなど)をPrompt AIが読み取り、短いコメントを吹き出しに表示
+- コメントはWeb Speech APIで読み上げ、女の子の口パク・ジャンプも連動
+- Prompt APIが使えない環境ではダミーコメントで遊べます
+- キーボード操作：← → 移動 / ↑ 回転 / ↓ 落下 / スペース 一気に落下 / P 一時停止
