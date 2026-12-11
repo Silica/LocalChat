@@ -94,8 +94,8 @@
     }
     .pill-btn { cursor: pointer; font-family: inherit; transition: transform 0.15s, box-shadow 0.15s; }
     .pill-btn:hover { transform: translateY(-1px); box-shadow: 0 6px 14px rgba(185, 149, 240, 0.22); }
-    #ai-status { display: inline-flex; align-items: center; gap: 6px; }
-    #ai-status::before {
+    #ai-status, #overlay-ai { display: inline-flex; align-items: center; gap: 6px; }
+    #ai-status::before, #overlay-ai::before {
       content: "";
       width: 7px;
       height: 7px;
@@ -103,12 +103,13 @@
       background: #ffc44d;
       box-shadow: 0 0 0 3px rgba(255, 196, 77, 0.2);
     }
-    #ai-status[data-kind="ready"] { background: #e7fbf3; border-color: #b9eeda; color: #11745a; }
-    #ai-status[data-kind="ready"]::before { background: #2fc794; box-shadow: 0 0 0 3px rgba(47, 199, 148, 0.18); }
-    #ai-status[data-kind="fallback"] { background: #fff4dd; border-color: #ffe1a3; color: #986300; }
-    #ai-status[data-kind="fallback"]::before { background: #ffb020; box-shadow: 0 0 0 3px rgba(255, 176, 32, 0.2); }
-    #ai-status[data-kind="loading"] { background: #f3edff; border-color: #e3d4ff; color: #7b55b8; }
-    #ai-status[data-kind="loading"]::before { animation: statusPulse 1.2s ease-in-out infinite; }
+    #ai-status[data-kind="ready"], #overlay-ai[data-kind="ready"] { background: #e7fbf3; border-color: #b9eeda; color: #11745a; }
+    #ai-status[data-kind="ready"]::before, #overlay-ai[data-kind="ready"]::before { background: #2fc794; box-shadow: 0 0 0 3px rgba(47, 199, 148, 0.18); }
+    #ai-status[data-kind="fallback"], #overlay-ai[data-kind="fallback"] { background: #fff4dd; border-color: #ffe1a3; color: #986300; }
+    #ai-status[data-kind="fallback"]::before, #overlay-ai[data-kind="fallback"]::before { background: #ffb020; box-shadow: 0 0 0 3px rgba(255, 176, 32, 0.2); }
+    #ai-status[data-kind="loading"], #overlay-ai[data-kind="loading"] { background: #f3edff; border-color: #e3d4ff; color: #7b55b8; }
+    #ai-status[data-kind="loading"]::before, #overlay-ai[data-kind="loading"]::before { animation: statusPulse 1.2s ease-in-out infinite; }
+    #overlay-ai { display: flex; width: fit-content; margin: 12px auto 0; font-size: 0.68rem; }
     @keyframes statusPulse {
       0%, 100% { transform: scale(0.75); opacity: 0.6; }
       50% { transform: scale(1.15); opacity: 1; }
@@ -437,6 +438,7 @@
             <h3 id="overlay-title">ようこそ！</h3>
             <p id="overlay-text">ミントが見守ってるよ。<br>キーボードか下のボタンで遊んでね。</p>
             <button id="start-btn" class="start-btn" type="button">ゲームスタート</button>
+            <span id="overlay-ai" class="pill" data-kind="loading">AI 準備中…</span>
           </div>
         </div>
       </div>
@@ -615,6 +617,7 @@
     const askBtn = $('ask-btn');
     const soundBtn = $('sound-btn');
     const aiStatusEl = $('ai-status');
+    const overlayAiEl = $('overlay-ai');
     const aiNoteEl = $('ai-note');
     const bubbleEl = $('bubble');
     const bubbleTextEl = $('bubble-text');
@@ -1218,6 +1221,9 @@
     function setAIStatus(kind, text) {
       aiStatusEl.dataset.kind = kind;
       aiStatusEl.textContent = text;
+      // ゲーム開始ボタンの近くにも同じ状態を表示する（開始前にAIの準備状況が分かる）
+      overlayAiEl.dataset.kind = kind;
+      overlayAiEl.textContent = text;
     }
 
     function getLanguageModelAPI() {
@@ -1417,10 +1423,15 @@
       if (imageCap) {
         try {
           const blob = await captureBoardBlob();
-          input = [
-            { type: 'text', value: buildCommentPrompt(reason) },
-            { type: 'image', value: blob }
-          ];
+          // マルチモーダル入力は role/content を持つメッセージ配列で渡す
+          // （コンテンツパーツをそのまま渡すと Prompt API が例外を投げる）
+          input = [{
+            role: 'user',
+            content: [
+              { type: 'text', value: buildCommentPrompt(reason) },
+              { type: 'image', value: blob }
+            ]
+          }];
         } catch (err) {
           console.warn('盤面画像を添付できませんでした', err);
         }
@@ -1458,8 +1469,11 @@
       aiNoteEl.textContent = '盤面をチェック中…';
 
       let text = '';
+      let aiError = false;
       try {
-        if (aiMode === 'ready' && lmSession) {
+        if (aiMode === 'ready') {
+          // セッションが失われていても次のコメントで作り直して再試行する
+          if (!lmSession) await createSession();
           text = await streamAIComment(reason);
         } else {
           await delay(450);
@@ -1468,6 +1482,7 @@
       } catch (err) {
         console.error('コメント生成エラー', err);
         sessionDirty = true;
+        aiError = true;
         text = fallbackComment(reason);
       }
 
@@ -1476,9 +1491,18 @@
       speak(text);
 
       bubbleEl.classList.remove('thinking');
-      aiNoteEl.textContent = aiMode === 'ready'
-        ? 'Prompt AI 稼働中（端末内で処理）'
-        : 'ダミーモードで応援中';
+      if (aiMode === 'ready') {
+        if (aiError) {
+          // 「準備完了」のままダミーが出る誤解を避ける
+          setAIStatus('fallback', 'AI エラー（ダミー）');
+          aiNoteEl.textContent = 'AIの応答に失敗したため、ダミーコメントで応援中';
+        } else {
+          setAIStatus('ready', 'Prompt AI 準備完了');
+          aiNoteEl.textContent = 'Prompt AI 稼働中（端末内で処理）';
+        }
+      } else {
+        aiNoteEl.textContent = 'ダミーモードで応援中';
+      }
       commentBusy = false;
 
       if (queuedComment) {
